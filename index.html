@@ -429,6 +429,83 @@ function decodePlan(text){
  return p;
 }
 
+const root="https://api.github.com/repos/halajmix/clinic-planner-private-sync";
+async function call(token,path,options={}){
+ const response=await fetch(root+path,{cache:"no-store",redirect:"error",credentials:"omit",referrerPolicy:"no-referrer",...options,headers:{Authorization:"Bearer "+token,Accept:"application/vnd.github+json","Content-Type":"application/json"}});
+ if(response.ok)return response.json();
+ const error=new Error(response.status===409||response.status===422?"تغيّرت النسخة أثناء الحفظ؛ ستتم إعادة المقارنة.":response.status===401||response.status===403||response.status===404?"تحقّق من صلاحية الرمز واختيار المستودع الخاص وصلاحية قراءة المحتوى وكتابته.":"تعذّر الاتصال. تعديلاتك محفوظة في هذا المتصفح.");
+ error.status=response.status;throw error;
+}
+async function privateOnly(token){
+ const repo=await call(token,"");if(repo.private!==true||repo.visibility!=="private")throw Error("توقفت المزامنة لأن المستودع غير خاص.");
+}
+async function readRemote(token){
+ await privateOnly(token);
+ let file;try{file=await call(token,"/contents/plan.json?ref=main");}catch(e){if(e.status===404)return null;throw e}
+ if(file.encoding!=="base64")throw Error("تعذرت قراءة ملف المزامنة؛ احتفظ بنسخة محلية.");
+ const bytes=Uint8Array.from(atob(file.content),c=>c.charCodeAt(0));
+ return {sha:file.sha,plan:decodePlan(new TextDecoder().decode(bytes))};
+}
+async function writeRemote(token,plan,sha){
+ await privateOnly(token);
+ const text=encodePlan(plan);decodePlan(text);
+ const bytes=new TextEncoder().encode(text);
+ if(bytes.length>950000)throw Error("تجاوزت الخطة حجم ملف المزامنة المدعوم.");
+ let raw="";for(const b of bytes)raw+=String.fromCharCode(b);
+ const reply=await call(token,"/contents/plan.json",{method:"PUT",body:JSON.stringify({message:"Update staffing plan",branch:"main",content:btoa(raw),...(sha?{sha}:{})})});
+ return reply.content.sha;
+}
+function direction(base,local,remote){
+ if(!remote)return base?"missing":"push";
+ if(JSON.stringify(local)===JSON.stringify(remote.plan))return "same";
+ if(!base)return "choose";
+ if(base.sha===remote.sha)return "push";
+ return JSON.stringify(base.plan)===JSON.stringify(local)?"pull":"choose";
+}
+
+const prefix="clinic-staff-sync-v1.",baseKey=prefix+"base",sessionKey=prefix+"session";
+function stored(storage,key){try{return JSON.parse(storage.getItem(key))}catch{return null}}
+function PrivateSync({plan,load}){
+ const [token,T]=react.useState(()=>stored(sessionStorage,sessionKey)||""),[entry,E]=react.useState(""),[message,M]=react.useState(""),[choice,C]=react.useState(null);
+ const current=react.useRef(plan),apply=react.useRef(load),base=react.useRef(stored(localStorage,baseKey)),generation=react.useRef(0),busy=react.useRef(false),pending=react.useRef(null),run=react.useRef(null);
+ current.current=plan;apply.current=load;
+ function saveBase(value){localStorage.setItem(baseKey,JSON.stringify(value));base.current=value;}
+ function ask(remote){pending.current=remote;C(remote);M("توجد خطتان مختلفتان. اختر النسخة التي تريد استخدامها على الجهازين.");}
+ function accept(remote){localStorage.setItem(prefix+"before-pull",JSON.stringify(current.current));saveBase(remote);current.current=remote.plan;apply.current(remote.plan);}
+ react.useEffect(()=>{
+  const gen=++generation.current;busy.current=false;pending.current=null;C(null);
+  if(!token){run.current=null;return}
+  async function sync(force){
+   if(document.hidden&&!force||busy.current||pending.current&&!force)return;
+   busy.current=true;
+   try{
+    const remote=await readRemote(token);if(gen!==generation.current)return;
+    if(force&&remote?.sha!==pending.current?.sha){pending.current=null;C(null);if(remote)ask(remote);else M("اختفى الملف السحابي. أوقف المزامنة وأعد ربط الجهاز.");return}
+    const local=current.current, decision=force||direction(base.current,local,remote);
+    if(decision==="missing"){M("اختفى الملف السحابي؛ أُوقف الرفع التلقائي لحماية النسختين.");return}
+    if(decision==="choose"){ask(remote);return}
+    if(decision==="pull")accept(remote);
+    if(decision==="same"&&base.current?.sha!==remote.sha)saveBase(remote);
+    if(decision==="push"){const sha=await writeRemote(token,local,remote?.sha);if(gen!==generation.current)return;saveBase({sha,plan:local});}
+    pending.current=null;C(null);M("آخر مزامنة "+new Date().toLocaleTimeString("ar-OM"));
+   }catch(e){if(gen===generation.current)M(e.message==="Failed to fetch"?"الاتصال غير متاح؛ ستُعاد المحاولة تلقائيًا.":e.message);}
+   finally{if(gen===generation.current)busy.current=false;}
+  }
+  run.current=sync;sync();const timer=setInterval(()=>sync(),10000);
+  const visible=()=>sync();document.addEventListener("visibilitychange",visible);window.addEventListener("online",visible);
+  return ()=>{generation.current++;run.current=null;clearInterval(timer);window.removeEventListener("online",visible);document.removeEventListener("visibilitychange",visible);};
+ },[token]);
+ react.useEffect(()=>{if(!token)return;const timer=setTimeout(()=>run.current?.(),1200);return ()=>clearTimeout(timer)},[plan,token]);
+ function connect(){const t=entry.trim();if(!t.startsWith("github_pat_")){M("استخدم رمز GitHub محدود الصلاحيات.");return}sessionStorage.setItem(sessionKey,JSON.stringify(t));E("");T(t);M("جارٍ ربط الجهاز…");}
+ function disconnect(){generation.current++;sessionStorage.removeItem(sessionKey);T("");M("تم فصل الجهاز. الخطة المحلية محفوظة.");}
+ return jsxRuntime.jsxs('section', { className: "panel", children: [jsxRuntime.jsx('h2', { children: "المزامنة الخاصة بين الأجهزة"   })
+ , token?jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [jsxRuntime.jsx('p', { children: "تُراجع الخطة كل ١٠ ثوانٍ أثناء فتح الحاسبة."       }), jsxRuntime.jsx('button', { onClick: disconnect, children: "فصل هذا الجهاز"  })]}):jsxRuntime.jsxs(jsxRuntime.Fragment, { children: [
+ jsxRuntime.jsxs('p', { children: ["اربط كل جهاز برمز GitHub محدود لهذا المستودع فقط: "         , jsxRuntime.jsx('b', { dir: "ltr", children: "clinic-planner-private-sync"}), ". اختر Only select repositories ثم Contents: Read and write. يُحفظ الرمز في جلسة التبويب؛ وقد يلزم إدخاله بعد إغلاقها."                   ]}), jsxRuntime.jsx('a', { target: "_blank", rel: "noreferrer", href: "https://github.com/settings/personal-access-tokens/new?name=Clinic%20planner%20sync&target_name=halajmix&contents=write", children: "إنشاء رمز جهاز على GitHub"    })
+ , jsxRuntime.jsxs('label', { children: ["رمز الجهاز" , jsxRuntime.jsx('input', { type: "password", autoComplete: "off", value: entry, onChange: e=>E(e.target.value),})]}), jsxRuntime.jsx('button', { disabled: !entry.trim(), onClick: connect, children: "ربط الجهاز وتفعيل المزامنة"   })
+ , jsxRuntime.jsx('p', { children: "عند أول ربط، تُرفع خطة الجهاز إلى المستودع الخاص إذا لم تكن هناك خطة سحابية. يستطيع من يملك صلاحية قراءة ذلك المستودع الاطلاع على الخطة وسجل إصداراتها."                          })]})
+ , jsxRuntime.jsx('p', { role: "status", children: message}), choice&&jsxRuntime.jsxs('div', { children: [jsxRuntime.jsxs('p', { children: ["النسخة السحابية: "  , choice.plan.team.length, " موظفين · "   , choice.plan.month+1, "/", choice.plan.year, ". الجهاز الحالي: "   , plan.team.length, " موظفين · "   , plan.month+1, "/", plan.year, "."]}), jsxRuntime.jsx('button', { onClick: ()=>run.current?.("pull"), children: "اعتماد الخطة السحابية على هذا الجهاز"     }), " " , jsxRuntime.jsx('button', { onClick: ()=>run.current?.("push"), children: "اعتماد خطة هذا الجهاز على السحابة"     })]})]})
+}
+
 function PlanTransfer({plan,load}){
  const input=react.useRef(null),[pending,preview]=react.useState(null),[notice,say]=react.useState("");
  function download(){
@@ -582,6 +659,7 @@ function DashboardContent(){
  const linked="https://www.thearabianstories.com/2026/12/10/oman-sets-ro-240-minimum-wage-and-80-hour-thresholds-for-part-time-workers-to-count-towards-omanisation/";
  return jsxRuntime.jsxs('article', { className: "pay", dir: "rtl", lang: "ar", children: [jsxRuntime.jsxs('header', { children: [jsxRuntime.jsx('p', { children: "تخطيط رواتب العيادة"  }), jsxRuntime.jsx('h1', { children: "ميزانية فريق العيادة"  }), jsxRuntime.jsx('span', { children: "عقود العُمانيين • الأجر العادي لشهر كامل بالريال العُماني"        })]})
  , jsxRuntime.jsxs('section', { className: "panel controls" , children: [jsxRuntime.jsxs('label', { children: ["الشهر", jsxRuntime.jsx('select', { value: s.month, onChange: e=>update({month:+e.target.value}), children: months.map((v,i)=>jsxRuntime.jsx('option', { value: i, children: v}, v))})]}), jsxRuntime.jsxs('label', { children: ["السنة", jsxRuntime.jsx('select', { value: s.year, onChange: e=>update({year:+e.target.value}), children: Array.from({length:20},(_,i)=>2026+i).map(v=>jsxRuntime.jsx('option', { value: v, children: v}, v))})]})]})
+ , jsxRuntime.jsx(PrivateSync, { plan: s, load: next=>{set(next);select(next.team[0]?.id);bump(v=>v+1);},})
  , jsxRuntime.jsx(PlanTransfer, { plan: s, load: next=>{set(next);select(next.team[0]?.id);bump(v=>v+1);},})
  , jsxRuntime.jsx('div', { className: "kpis", children: [["موظفو الدوام الكامل",fmt(team.filter(x=>x.type==="full").length)],["موظفو الدوام الجزئي",fmt(team.filter(x=>x.type==="part").length)],["ساعات الفريق",fmt(results.reduce((a,x)=>a+x.total,0))],["تكلفة العيادة الشهرية",money(results.reduce((a,x)=>a+x.cost,0))]].map(([k,v])=>jsxRuntime.jsxs('div', { children: [jsxRuntime.jsx('small', { children: k}), jsxRuntime.jsx('strong', { children: v})]}, k))})
  , jsxRuntime.jsxs('section', { className: "panel", children: [jsxRuntime.jsx('h2', { children: "الفريق وتكلفة كل موظف"   }), jsxRuntime.jsxs('div', { className: "controls", children: [jsxRuntime.jsxs('label', { children: ["الدور المطلوب" , jsxRuntime.jsx('select', { value: hireRole, onChange: e=>H(e.target.value), children: roles.map(x=>jsxRuntime.jsx('option', { children: x}, x))})]}), num("عدد الموظفين للإضافة",quantity,Q,100), jsxRuntime.jsx('button', { onClick: ()=>add("full"), children: "＋ إضافة موظف كامل"   }), jsxRuntime.jsx('button', { onClick: ()=>add("part"), children: "＋ إضافة موظف جزئي"   })]}), jsxRuntime.jsx('div', { className: "scroll", children: jsxRuntime.jsxs('table', { children: [jsxRuntime.jsx('thead', { children: jsxRuntime.jsx('tr', { children: ["الموظف","العقد","الساعات","الراتب","صافي الموظف","حصة العيادة","تكلفة العيادة"].map(x=>jsxRuntime.jsx('th', { children: x}, x))})}), jsxRuntime.jsx('tbody', { children: team.map((x,i)=>jsxRuntime.jsxs('tr', { className: i===index?"current":"", children: [jsxRuntime.jsx('td', { children: jsxRuntime.jsxs('button', { onClick: ()=>select(x.id), children: [x.role, " · "  , fmt(i+1)]})}), jsxRuntime.jsx('td', { children: x.type==="full"?"كامل":"جزئي"}), [fmt(results[i].total),...[results[i].gross,results[i].net,results[i].employer,results[i].cost].map(money)].map((v,j)=>jsxRuntime.jsx('td', { children: v}, j))]}, x.id))})]})})]})
