@@ -402,6 +402,51 @@ var jsxRuntime = require('react/jsx-runtime');
 var react = require('react');
 var dataApp = require('@openai/data-app');
 
+const format="oman-clinic-staff-plan";
+const record=v=>v!==null&&typeof v==="object"&&!Array.isArray(v);
+const numeric=(v,min,max)=>typeof v==="number"&&Number.isFinite(v)&&v>=min&&v<=max;
+const field=(v,max)=>v===""||numeric(v,0,max);
+const time$2=v=>typeof v==="string"&&/^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+function requireValue(valid){if(!valid)throw new Error("الملف لا يحتوي على خطة مكتملة وصالحة لهذه الحاسبة.")}
+function person(p){
+ requireValue(record(p)&&typeof p.id==="string"&&p.id.length>0&&["موظفة استقبال","مساعدة أسنان"].includes(p.role)&&["full","part"].includes(p.type));
+ requireValue(Array.isArray(p.days)&&p.days.every(v=>Number.isInteger(v)&&numeric(v,0,6))&&field(p.hours,24)&&field(p.salary,100000)&&field(p.rate,1000));
+ requireValue(record(p.exceptions)&&Object.entries(p.exceptions).every(([k,v])=>/^\d{4}\/\d{1,2}\/\d{1,2}$/.test(k)&&field(v,24)));
+ for(const k of ["shiftStart","pauseAt"])requireValue(p[k]==null||p[k]===""||time$2(p[k]));
+ requireValue(p.pauseMinutes==null||field(p.pauseMinutes,600));
+ for(const k of ["qualified","registered"])requireValue(p[k]==null||typeof p[k]==="boolean");
+ requireValue(p.qualifications==null||(record(p.qualifications)&&Object.entries(p.qualifications).every(([k,v])=>/^\d{4}\/\d{1,2}$/.test(k)&&typeof v==="boolean")));
+ requireValue(p.dailyShifts==null||(record(p.dailyShifts)&&Object.entries(p.dailyShifts).every(([k,s])=>/^[0-6]$/.test(k)&&record(s)&&time$2(s.start)&&time$2(s.pause)&&field(s.hours,24)&&field(s.minutes,600))));
+}
+function team(v){requireValue(Array.isArray(v));v.forEach(person);requireValue(new Set(v.map(p=>p.id)).size===v.length);}
+function encodePlan(plan){return JSON.stringify({format,version:1,plan},null,2)}
+function decodePlan(text){
+ let file;try{file=JSON.parse(text.replace(/^\uFEFF/,""));}catch{throw new Error("تعذرت قراءة الملف. اختر ملف JSON صادرًا من الحاسبة.")}
+ requireValue(record(file)&&file.format===format);
+ if(file.version!==1)throw new Error("إصدار ملف الخطة غير مدعوم. افتح أحدث نسخة من الحاسبة.");
+ const p=file.plan;requireValue(record(p)&&Number.isInteger(p.year)&&numeric(p.year,2026,2045)&&Number.isInteger(p.month)&&numeric(p.month,0,11)&&field(p.target,1000)&&(p.reliefRate==null||numeric(p.reliefRate,3,Number.MAX_VALUE)));
+ team(p.team);if(p.previousTeam!=null)team(p.previousTeam);
+ return p;
+}
+
+function PlanTransfer({plan,load}){
+ const input=react.useRef(null),[pending,preview]=react.useState(null),[notice,say]=react.useState("");
+ function download(){
+  const url=URL.createObjectURL(new Blob([encodePlan(plan)],{type:"application/json;charset=utf-8"}));
+  const link=document.createElement("a");link.href=url;link.download="clinic-plan-"+plan.year+"-"+String(plan.month+1).padStart(2,"0")+".json";
+  document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+  say("احفظ الملف ثم افتحه من زر استيراد خطة على الجهاز الآخر.");
+ }
+ async function read(e){
+  const file=e.target.files?.[0];e.target.value="";if(!file)return;
+  preview(null);say("");
+  try{preview(decodePlan(await file.text()));}catch(error){say(error.message);}
+ }
+ return jsxRuntime.jsxs('section', { className: "panel", children: [jsxRuntime.jsx('h2', { children: "نقل الخطة بين الأجهزة"   }), jsxRuntime.jsxs('div', { className: "controls", children: [jsxRuntime.jsx('button', { onClick: download, children: "تصدير الخطة" }), jsxRuntime.jsx('button', { onClick: ()=>input.current.click(), children: "استيراد خطة" }), jsxRuntime.jsx('input', { ref: input, type: "file", hidden: true, accept: ".json,application/json", onChange: read,})]})
+ , pending&&jsxRuntime.jsxs('div', { children: [jsxRuntime.jsxs('p', { children: ["الخطة المستوردة لشهر "   , new Date(pending.year,pending.month,1).toLocaleDateString("ar-OM",{year:"numeric",month:"long"}), "، وعدد الموظفات "   , pending.team.length.toLocaleString("ar-OM"), ". سيحل جدولها وإعداداتها محل الخطة الحالية على هذا الجهاز."         ]}), jsxRuntime.jsxs('div', { className: "controls", children: [jsxRuntime.jsx('button', { onClick: ()=>{load(pending);preview(null);say("تم استيراد الخطة.");}, children: "اعتماد الخطة المستوردة"  }), jsxRuntime.jsx('button', { onClick: ()=>{preview(null);say("تم إلغاء الاستيراد.");}, children: "إلغاء"})]})]})
+ , jsxRuntime.jsx('span', { role: "status", children: notice})]})
+}
+
 const value = JSON.parse("{\"1\":[{\"hours\":10,\"ft\":[],\"pt\":[[0,4,3],[3,6,4]]},{\"hours\":4,\"ft\":[[0,8,5]],\"pt\":[[5,4,6]]},{\"hours\":0,\"ft\":[[0,8,2],[1,8,3]],\"pt\":[]},{\"hours\":0,\"ft\":[[0,8,2],[0,8,2],[1,8,3]],\"pt\":[]}],\"2\":[{\"hours\":20,\"ft\":[],\"pt\":[[0,4,3],[0,4,3],[3,6,4],[3,6,4]]},{\"hours\":14,\"ft\":[[0,8,4]],\"pt\":[[0,4,3],[3,6,5],[5,4,6]]},{\"hours\":8,\"ft\":[[0,8,2],[1,8,3]],\"pt\":[[0,4,1],[5,4,6]]},{\"hours\":4,\"ft\":[[0,8,2],[0,8,3],[1,8,4]],\"pt\":[[5,4,6]]},{\"hours\":0,\"ft\":[[0,8,2],[0,8,2],[1,8,3],[1,8,3]],\"pt\":[]},{\"hours\":0,\"ft\":[[0,8,2],[0,8,2],[0,8,2],[1,8,3],[1,8,3]],\"pt\":[]}]}");
 
 const positions=["الاستقبال","الكرسي الأول","الكرسي الثاني"];
@@ -529,6 +574,7 @@ function DashboardContent(){
  const edit=o=>update({team:team.map((x,i)=>i===index?{...x,...o}:x)});
  const [quantity,Q]=react.useState(1),[hireRole,H]=react.useState(roles[1]);
  const add=(type)=>{const hires=Array.from({length:Math.min(100,Math.max(1,Math.floor(quantity)))},()=>newPerson(hireRole,type));update({team:[...team,...hires]});select(hires[0].id);};
+ const [revision,bump]=react.useState(0);
  const period=s.year+"/"+s.month;
  const qualified=x=>Boolean(x.qualifications?.[period]);
  const num=(label,value,fn,max,step=1)=>jsxRuntime.jsxs('label', { children: [label, jsxRuntime.jsx('input', { type: "number", min: "0", max: max, step: step, value: value, onChange: e=>fn(e.target.value===""?"":Math.min(max,Math.max(0,Number(e.target.value)))),})]});
@@ -536,6 +582,7 @@ function DashboardContent(){
  const linked="https://www.thearabianstories.com/2026/12/10/oman-sets-ro-240-minimum-wage-and-80-hour-thresholds-for-part-time-workers-to-count-towards-omanisation/";
  return jsxRuntime.jsxs('article', { className: "pay", dir: "rtl", lang: "ar", children: [jsxRuntime.jsxs('header', { children: [jsxRuntime.jsx('p', { children: "تخطيط رواتب العيادة"  }), jsxRuntime.jsx('h1', { children: "ميزانية فريق العيادة"  }), jsxRuntime.jsx('span', { children: "عقود العُمانيين • الأجر العادي لشهر كامل بالريال العُماني"        })]})
  , jsxRuntime.jsxs('section', { className: "panel controls" , children: [jsxRuntime.jsxs('label', { children: ["الشهر", jsxRuntime.jsx('select', { value: s.month, onChange: e=>update({month:+e.target.value}), children: months.map((v,i)=>jsxRuntime.jsx('option', { value: i, children: v}, v))})]}), jsxRuntime.jsxs('label', { children: ["السنة", jsxRuntime.jsx('select', { value: s.year, onChange: e=>update({year:+e.target.value}), children: Array.from({length:20},(_,i)=>2026+i).map(v=>jsxRuntime.jsx('option', { value: v, children: v}, v))})]})]})
+ , jsxRuntime.jsx(PlanTransfer, { plan: s, load: next=>{set(next);select(next.team[0]?.id);bump(v=>v+1);},})
  , jsxRuntime.jsx('div', { className: "kpis", children: [["موظفو الدوام الكامل",fmt(team.filter(x=>x.type==="full").length)],["موظفو الدوام الجزئي",fmt(team.filter(x=>x.type==="part").length)],["ساعات الفريق",fmt(results.reduce((a,x)=>a+x.total,0))],["تكلفة العيادة الشهرية",money(results.reduce((a,x)=>a+x.cost,0))]].map(([k,v])=>jsxRuntime.jsxs('div', { children: [jsxRuntime.jsx('small', { children: k}), jsxRuntime.jsx('strong', { children: v})]}, k))})
  , jsxRuntime.jsxs('section', { className: "panel", children: [jsxRuntime.jsx('h2', { children: "الفريق وتكلفة كل موظف"   }), jsxRuntime.jsxs('div', { className: "controls", children: [jsxRuntime.jsxs('label', { children: ["الدور المطلوب" , jsxRuntime.jsx('select', { value: hireRole, onChange: e=>H(e.target.value), children: roles.map(x=>jsxRuntime.jsx('option', { children: x}, x))})]}), num("عدد الموظفين للإضافة",quantity,Q,100), jsxRuntime.jsx('button', { onClick: ()=>add("full"), children: "＋ إضافة موظف كامل"   }), jsxRuntime.jsx('button', { onClick: ()=>add("part"), children: "＋ إضافة موظف جزئي"   })]}), jsxRuntime.jsx('div', { className: "scroll", children: jsxRuntime.jsxs('table', { children: [jsxRuntime.jsx('thead', { children: jsxRuntime.jsx('tr', { children: ["الموظف","العقد","الساعات","الراتب","صافي الموظف","حصة العيادة","تكلفة العيادة"].map(x=>jsxRuntime.jsx('th', { children: x}, x))})}), jsxRuntime.jsx('tbody', { children: team.map((x,i)=>jsxRuntime.jsxs('tr', { className: i===index?"current":"", children: [jsxRuntime.jsx('td', { children: jsxRuntime.jsxs('button', { onClick: ()=>select(x.id), children: [x.role, " · "  , fmt(i+1)]})}), jsxRuntime.jsx('td', { children: x.type==="full"?"كامل":"جزئي"}), [fmt(results[i].total),...[results[i].gross,results[i].net,results[i].employer,results[i].cost].map(money)].map((v,j)=>jsxRuntime.jsx('td', { children: v}, j))]}, x.id))})]})})]})
  , p&&jsxRuntime.jsxs('section', { className: "panel", children: [jsxRuntime.jsxs('h2', { children: ["جدول " , p.role, " · "  , fmt(index+1)]}), jsxRuntime.jsxs('div', { className: "controls", children: [jsxRuntime.jsxs('label', { children: ["الدور", jsxRuntime.jsx('select', { value: p.role, onChange: e=>edit({role:e.target.value}), children: roles.map(x=>jsxRuntime.jsx('option', { children: x}, x))})]}), jsxRuntime.jsxs('label', { children: ["نوع العقد" , jsxRuntime.jsxs('select', { value: p.type, onChange: e=>edit({type:e.target.value}), children: [jsxRuntime.jsx('option', { value: "part", children: "جزئي"}), jsxRuntime.jsx('option', { value: "full", children: "كامل"})]})]}), p.type==="part"?num("أجر الساعة (ر.ع.)",p.rate,v=>edit({rate:v}),1000,.001):num("الراتب الشهري الإجمالي (ر.ع.)",p.salary,v=>edit({salary:v}),100000,.001), num("ساعات مدفوعة في يوم الدوام",p.hours,v=>edit({hours:v}),24,.25)]})
@@ -548,7 +595,7 @@ function DashboardContent(){
  , jsxRuntime.jsxs('label', { className: "check", children: [jsxRuntime.jsx('input', { type: "checkbox", checked: p.registered, onChange: e=>edit({registered:e.target.checked}),}), "مسجّل بالفعل في صندوق الحماية الاجتماعية"     ]})
  , p.type==="part"&&jsxRuntime.jsxs('label', { className: "check", children: [jsxRuntime.jsx('input', { type: "checkbox", checked: qualified(p), onChange: e=>edit({qualifications:{...p.qualifications,[period]:e.target.checked}}),}), "كان مسجّلًا كباحث عن عمل وأكمل ثلاثة أشهر لدى العيادة في الشهر المحدد"            ]})
  , jsxRuntime.jsx('button', { onClick: ()=>update({team:team.filter(x=>x.id!==p.id)}), children: "إزالة هذه الوظيفة من الخطة"    })]}, p.id)
- , jsxRuntime.jsx(Planner, { year: s.year, month: s.month, rate: s.reliefRate??3, newPerson: newPerson, onApply: next=>{update({previousTeam:team,team:next});select(next[0].id);},}, period+"/"+(s.reliefRate??3))
+ , jsxRuntime.jsx(Planner, { year: s.year, month: s.month, rate: s.reliefRate??3, newPerson: newPerson, onApply: next=>{update({previousTeam:team,team:next});select(next[0].id);},}, revision+"/"+period+"/"+(s.reliefRate??3))
  , s.previousTeam&&jsxRuntime.jsx('button', { onClick: ()=>update({team:s.previousTeam,previousTeam:null}), children: "استرجاع الفريق السابق"  })
  , jsxRuntime.jsx(Coverage, { team: team, year: s.year, month: s.month, rate: s.reliefRate??3, setRate: v=>update({reliefRate:v}), employer: r.employer,}, period)
  , jsxRuntime.jsx(dataApp.DataComponent, { variant: "card", id: "team-rules", queryId: "rules", title: "التعمين وتنبيهات الجدول"  , children: jsxRuntime.jsxs('section', { className: "panel", children: [jsxRuntime.jsx('h2', { children: "التعمين · عيادة بكرسيين"   }), jsxRuntime.jsx('p', { children: "لم نجد عددًا ملزمًا تحدده الكراسي وحدها. يتأثر الالتزام بالنشاط والفئة المهنية وعمر السجل ووضع المنشأة. القاعدة العامة لتعيين عُماني بعد مرور سنة على السجل لها آليات تطبيق حسب فئة المنشأة."                              })
